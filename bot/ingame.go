@@ -33,7 +33,9 @@ func (c *client) HandleGame(ctx context.Context) error {
 
 			if p.ID == int32(c.packetMgr.GetClientboundPacketID("ClientboundBundleDelimiter")) {
 				// Bundle delimiter should always have empty payload
-				log.Printf("[BUNDLE] Opening delimiter - PacketID=%d, DataLen=%d bytes", p.ID, len(p.Data))
+				if PacketDebugEnabled {
+					log.Printf("[BUNDLE] Opening delimiter - PacketID=%d, DataLen=%d bytes", p.ID, len(p.Data))
+				}
 				if len(p.Data) > 0 {
 					log.Printf("[BUNDLE] WARNING: Bundle delimiter has non-empty payload! Data=%x", p.Data)
 				}
@@ -90,7 +92,9 @@ func (c *client) handleBundlePackets() (err error) {
 		}
 
 		if p.ID == int32(c.packetMgr.GetClientboundPacketID("ClientboundBundleDelimiter")) {
-			log.Printf("Received finishing ClientbundleDelimiter")
+			if PacketDebugEnabled {
+				log.Printf("Received finishing ClientbundleDelimiter")
+			}
 			// Do NOT record closing delimiter - same as opening delimiter, it's protocol-level only
 			if err := c.handlePacket(p); err != nil {
 				return err
@@ -109,7 +113,9 @@ func (c *client) handleBundlePackets() (err error) {
 
 handlePackets:
 	for i := range packets {
-		log.Printf("Handling bundle packet[%d].ID = %d\n", i, packets[i].ID)
+		if PacketDebugEnabled {
+			log.Printf("Handling bundle packet[%d].ID = %d\n", i, packets[i].ID)
+		}
 		if err := c.handlePacket(packets[i]); err != nil {
 			return err
 		}
