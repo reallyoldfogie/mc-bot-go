@@ -199,6 +199,29 @@ type Conn struct {
 	closed     atomic.Bool
 	name       string
 	logWriter  io.Writer // optional writer for logging all packets (clientbound + serverbound)
+
+	// pendingWrites counts packets that have been pushed onto send but
+	// not yet handed to the underlying mcnet.Conn.WritePacket - i.e. the
+	// current backlog between WritePacket (this type's own method,
+	// below) enqueueing and WriteLoop's blocking network write actually
+	// draining it. send itself (Tnze/go-mc's queue.Queue) has no Len()
+	// to introspect, and is unbounded by design (queue.NewLinkedQueue in
+	// mcbot.go) - this counter exists so a caller sending at a fixed
+	// cadence regardless of network conditions (PhysicsMovementExecutor,
+	// at 20 TPS) can tell whether its previous send has actually left
+	// the wire yet, instead of unconditionally queueing another one on
+	// top and letting an arbitrarily long backlog build up silently.
+	pendingWrites atomic.Int64
+}
+
+// PendingWrites returns how many packets are currently queued between
+// WritePacket and the underlying network write actually completing (see
+// pendingWrites' own doc comment). A caller sending at a fixed cadence
+// (e.g. a physics tick loop) can use a nonzero value here to detect that
+// the network write path is falling behind, rather than only finding out
+// once a backlog has already built up.
+func (c *Conn) PendingWrites() int64 {
+	return c.pendingWrites.Load()
 }
 
 func wrapConn(ctx context.Context, c *mcnet.Conn, qr, qw queue.Queue[pk.Packet], packetMgr models.PacketMgr, rec PacketRecorder, mirror MovementMirror, name string, logWriter io.Writer) *Conn {
@@ -248,6 +271,7 @@ func wrapConn(ctx context.Context, c *mcnet.Conn, qr, qw queue.Queue[pk.Packet],
 				if !ok {
 					break WriteLoop
 				}
+				wc.pendingWrites.Add(-1)
 				if PacketDebugEnabled {
 					log.Printf("[conn.WriteLoop %s] %#v", wc.name, p)
 				}
@@ -314,6 +338,7 @@ func (c *Conn) WritePacket(p pk.Packet) (err error) {
 	if !ok {
 		return errors.New("queue is full")
 	}
+	c.pendingWrites.Add(1)
 	return nil
 }
 
