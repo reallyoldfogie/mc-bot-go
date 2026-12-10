@@ -536,6 +536,24 @@ func TestComponentTypeNameResolvesLodestoneTrackerInBothTables(t *testing.T) {
 	require.False(t, ok, "an unknown ID must report ok=false, not a zero-value name")
 }
 
+// TestComponentTypeIDIsComponentTypeNamesInverse covers ComponentTypeID,
+// the name->ID direction ComponentTypeName's own doc comment describes as
+// its counterpart.
+func TestComponentTypeIDIsComponentTypeNamesInverse(t *testing.T) {
+	prev := currentSlotComponentUsesHashedTable.Load()
+	defer func() { currentSlotComponentUsesHashedTable.Store(prev) }()
+
+	SetCurrentSlotComponentEncoding(true)
+	id, ok := ComponentTypeID("lodestone_tracker")
+	require.True(t, ok)
+	name, ok := ComponentTypeName(id)
+	require.True(t, ok)
+	require.Equal(t, "lodestone_tracker", name)
+
+	_, ok = ComponentTypeID("not_a_real_component")
+	require.False(t, ok)
+}
+
 // TestBuildContainerTypesFromRegistryEntries covers the live-registry
 // container-type fix: a server's "minecraft:menu" registry is the
 // authoritative source for container-type protocol IDs (they can and do

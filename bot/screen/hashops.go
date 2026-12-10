@@ -131,6 +131,17 @@ func ComponentTypeName(id int32) (string, bool) {
 	return componentTypeName(id)
 }
 
+// ComponentTypeID is ComponentTypeName's inverse - resolves a component's
+// stable string name to its version-dependent numeric type ID under
+// whichever pre/post-hash table is currently selected. Exported for the
+// same reason ComponentTypeName is: a caller outside this package that
+// needs to construct or recognize a specific named component (e.g. a
+// test fixture, or ComponentTypeName's own counterpart check) without
+// duplicating this package's own table selection.
+func ComponentTypeID(name string) (int32, bool) {
+	return componentTypeID(name)
+}
+
 type hashCode struct {
 	value uint32
 }
