@@ -114,6 +114,23 @@ func componentTypeName(id int32) (string, bool) {
 	return name, ok
 }
 
+// ComponentTypeName resolves a Slot/HashedSlot component's version-
+// dependent numeric type ID (the same ID Slot.ReadFrom stores into its own
+// SlotComponent.Type, and that models.ItemComponent.Type then carries past
+// this package's boundary) back to its stable string name (e.g.
+// "lodestone_tracker" - no "minecraft:" prefix, matching
+// basetypes.SlotComponentTypeMappings' own convention), using whichever
+// pre/post-hash table SetCurrentSlotComponentEncoding last selected for
+// this process. Exported so a caller outside this package - mc-agent's
+// own agent package, decoding one specific named component off an
+// already-read ItemStack.Components list (docs/plans/
+// 27-stealth-avoidance-task-kind.md gap 4, local to mc-rsi-trainer and
+// untracked) - can resolve a numeric type ID without duplicating this
+// package's own version-aware table selection.
+func ComponentTypeName(id int32) (string, bool) {
+	return componentTypeName(id)
+}
+
 type hashCode struct {
 	value uint32
 }

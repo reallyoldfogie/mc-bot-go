@@ -506,6 +506,36 @@ func TestSlotComponentUsesHashedTable_DefaultsToHashed(t *testing.T) {
 	require.True(t, slotComponentUsesHashedTable())
 }
 
+// TestComponentTypeNameResolvesLodestoneTrackerInBothTables covers
+// ComponentTypeName, the exported wrapper over the package-private
+// componentTypeName lookup this type's own doc comment describes - a
+// caller outside this package needs it to decode a
+// "minecraft:lodestone_tracker" slot component by name regardless of
+// whether the connected server uses the pre- or post-1.21.5 hashed
+// component-ID table (the numeric ID itself differs between tables, the
+// name does not).
+func TestComponentTypeNameResolvesLodestoneTrackerInBothTables(t *testing.T) {
+	prev := currentSlotComponentUsesHashedTable.Load()
+	defer func() { currentSlotComponentUsesHashedTable.Store(prev) }()
+
+	SetCurrentSlotComponentEncoding(false)
+	preHashID, ok := componentTypeNameToIDPreHash["lodestone_tracker"]
+	require.True(t, ok, "lodestone_tracker must exist in the pre-hash table")
+	name, ok := ComponentTypeName(preHashID)
+	require.True(t, ok)
+	require.Equal(t, "lodestone_tracker", name)
+
+	SetCurrentSlotComponentEncoding(true)
+	postHashID, ok := componentTypeNameToIDPostHash["lodestone_tracker"]
+	require.True(t, ok, "lodestone_tracker must exist in the post-hash table")
+	name, ok = ComponentTypeName(postHashID)
+	require.True(t, ok)
+	require.Equal(t, "lodestone_tracker", name)
+
+	_, ok = ComponentTypeName(-999999)
+	require.False(t, ok, "an unknown ID must report ok=false, not a zero-value name")
+}
+
 // TestBuildContainerTypesFromRegistryEntries covers the live-registry
 // container-type fix: a server's "minecraft:menu" registry is the
 // authoritative source for container-type protocol IDs (they can and do
