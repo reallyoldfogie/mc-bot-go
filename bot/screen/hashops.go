@@ -116,6 +116,23 @@ func currentComponentTable() componentTable {
 	return componentTablesByVersion[defaultComponentTableVersion]
 }
 
+// IsKnownSlotComponentVersion reports whether version has its own entry in
+// componentTablesByVersion, as opposed to silently falling back to
+// defaultComponentTableVersion (currentComponentTable's own behavior for
+// an unset or unrecognized version - deliberately non-fatal there, since a
+// caller mid-connection has no good fallback). Exported so a caller that
+// maintains its own list of supported MC versions - e.g. mc-agent's
+// models.FullStandardVersionTests, one entry per handler_versions
+// package - can assert every version it supports also has a real table
+// here, rather than finding out live that a newly added version silently
+// fell back to the default (see
+// docs/bugs/mc-bot-go-post-hash-component-table-drift.md in mc-agent,
+// git-ignored, local to that repo, for how that happened once already).
+func IsKnownSlotComponentVersion(version string) bool {
+	_, ok := componentTablesByVersion[version]
+	return ok
+}
+
 // componentTable is one MC version's own slot-component name<->ID mapping,
 // built once from that version's generated basetypes.SlotComponentTypeMappings.
 type componentTable struct {

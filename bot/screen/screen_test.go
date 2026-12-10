@@ -576,6 +576,18 @@ func TestComponentTypeIDIsComponentTypeNamesInverse(t *testing.T) {
 	require.False(t, ok)
 }
 
+// TestIsKnownSlotComponentVersion covers IsKnownSlotComponentVersion, the
+// exported coverage check a caller with its own version list (e.g.
+// mc-agent's models.FullStandardVersionTests) can use to catch a newly
+// added version that has no matching entry in componentTablesByVersion,
+// rather than discovering it live via a silent default-table fallback.
+func TestIsKnownSlotComponentVersion(t *testing.T) {
+	for version := range componentTablesByVersion {
+		require.True(t, IsKnownSlotComponentVersion(version))
+	}
+	require.False(t, IsKnownSlotComponentVersion("99.99.99"))
+}
+
 // TestBuildContainerTypesFromRegistryEntries covers the live-registry
 // container-type fix: a server's "minecraft:menu" registry is the
 // authoritative source for container-type protocol IDs (they can and do
