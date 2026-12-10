@@ -77,7 +77,7 @@ type manager struct {
 func NewManager(c bot.Client, e ContainerEventsListener, packetMgr models.PacketMgr) Manager {
 	if packetMgr != nil {
 		models.SetCurrentNBTVersion(packetMgr.Name())
-		SetCurrentSlotComponentEncoding(packetMgr.VersionProtocol() >= hashedSlotProtocolThreshold)
+		SetCurrentSlotComponentVersion(packetMgr.Name())
 	}
 	m := &manager{
 		c:         c,

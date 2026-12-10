@@ -466,16 +466,16 @@ func TestOnSetPlayerInventory_UsesSlotCodecWhenSet(t *testing.T) {
 	require.Equal(t, pk.VarInt(7), m.inventory.GetSlots()[0].ID)
 }
 
-// TestComponentTypeMapping_VersionSplit covers the pre/post-1.21.5 slot
-// component mapping fix: type ID 10 means "can_place_on" pre-1.21.5 but
-// "enchantments" post-1.21.5 (component IDs were renumbered when the
-// HashedSlot rework landed), so using the wrong table silently produces the
-// wrong component.
+// TestComponentTypeMapping_VersionSplit covers the per-version slot
+// component mapping fix: type ID 10 means "can_place_on" under 1.21.1's own
+// table but "enchantments" under 1.21.5's (component IDs were renumbered
+// when the HashedSlot rework landed), so using the wrong version's table
+// silently produces the wrong component.
 func TestComponentTypeMapping_VersionSplit(t *testing.T) {
-	prev := currentSlotComponentUsesHashedTable.Load()
-	defer func() { currentSlotComponentUsesHashedTable.Store(prev) }()
+	prev := currentSlotComponentVersion.Load()
+	defer func() { currentSlotComponentVersion.Store(prev) }()
 
-	SetCurrentSlotComponentEncoding(false) // pre-1.21.5
+	SetCurrentSlotComponentVersion("1.21.1")
 	name, ok := componentTypeName(10)
 	require.True(t, ok)
 	require.Equal(t, "can_place_on", name)
@@ -483,7 +483,7 @@ func TestComponentTypeMapping_VersionSplit(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, int32(10), id)
 
-	SetCurrentSlotComponentEncoding(true) // 1.21.5+
+	SetCurrentSlotComponentVersion("1.21.5")
 	name, ok = componentTypeName(10)
 	require.True(t, ok)
 	require.Equal(t, "enchantments", name)
@@ -492,47 +492,69 @@ func TestComponentTypeMapping_VersionSplit(t *testing.T) {
 	require.Equal(t, int32(10), id)
 }
 
-// TestSlotComponentUsesHashedTable_DefaultsToHashed covers the
-// atomic.Pointer nil-means-default behavior (mirroring
-// mc-protocol-go/models.SetCurrentNBTVersion): callers who never call
-// SetCurrentSlotComponentEncoding (e.g. existing tests that construct a
-// Slot directly with no manager involved) must keep getting the original
-// 1.21.5+ table.
-func TestSlotComponentUsesHashedTable_DefaultsToHashed(t *testing.T) {
-	prev := currentSlotComponentUsesHashedTable.Load()
-	currentSlotComponentUsesHashedTable.Store(nil)
-	defer func() { currentSlotComponentUsesHashedTable.Store(prev) }()
+// TestComponentTypeMapping_DriftWithinPostHashRange covers the exact
+// regression a two-bucket pre/post-1.21.5 approximation would still get
+// wrong: ID 65 means lodestone_tracker under 1.21.11's own table, but
+// pot_decorations under 1.21.5's (both are "post-1.21.5" versions, so a
+// single representative post-hash table can't distinguish them).
+func TestComponentTypeMapping_DriftWithinPostHashRange(t *testing.T) {
+	prev := currentSlotComponentVersion.Load()
+	defer func() { currentSlotComponentVersion.Store(prev) }()
 
-	require.True(t, slotComponentUsesHashedTable())
+	SetCurrentSlotComponentVersion("1.21.5")
+	name, ok := componentTypeName(65)
+	require.True(t, ok)
+	require.Equal(t, "pot_decorations", name)
+
+	SetCurrentSlotComponentVersion("1.21.11")
+	name, ok = componentTypeName(65)
+	require.True(t, ok)
+	require.Equal(t, "lodestone_tracker", name)
 }
 
-// TestComponentTypeNameResolvesLodestoneTrackerInBothTables covers
+// TestCurrentComponentTable_DefaultsWhenUnsetOrUnknown covers the
+// atomic.Pointer nil-means-default behavior (mirroring
+// mc-protocol-go/models.SetCurrentNBTVersion): callers who never call
+// SetCurrentSlotComponentVersion (e.g. existing tests that construct a
+// Slot directly with no manager involved), or who set a version string
+// this package doesn't recognize, must keep getting the original 1.21.5
+// table.
+func TestCurrentComponentTable_DefaultsWhenUnsetOrUnknown(t *testing.T) {
+	prev := currentSlotComponentVersion.Load()
+	defer func() { currentSlotComponentVersion.Store(prev) }()
+
+	currentSlotComponentVersion.Store(nil)
+	name, ok := componentTypeName(65)
+	require.True(t, ok)
+	require.Equal(t, "pot_decorations", name, "unset should default to the 1.21.5 table")
+
+	SetCurrentSlotComponentVersion("99.99.99")
+	name, ok = componentTypeName(65)
+	require.True(t, ok)
+	require.Equal(t, "pot_decorations", name, "an unrecognized version string should also default to the 1.21.5 table")
+}
+
+// TestComponentTypeNameResolvesLodestoneTrackerAcrossVersions covers
 // ComponentTypeName, the exported wrapper over the package-private
 // componentTypeName lookup this type's own doc comment describes - a
 // caller outside this package needs it to decode a
 // "minecraft:lodestone_tracker" slot component by name regardless of
-// whether the connected server uses the pre- or post-1.21.5 hashed
-// component-ID table (the numeric ID itself differs between tables, the
-// name does not).
-func TestComponentTypeNameResolvesLodestoneTrackerInBothTables(t *testing.T) {
-	prev := currentSlotComponentUsesHashedTable.Load()
-	defer func() { currentSlotComponentUsesHashedTable.Store(prev) }()
+// which specific MC version the connected server actually is (the numeric
+// ID differs per version, the name does not).
+func TestComponentTypeNameResolvesLodestoneTrackerAcrossVersions(t *testing.T) {
+	prev := currentSlotComponentVersion.Load()
+	defer func() { currentSlotComponentVersion.Store(prev) }()
 
-	SetCurrentSlotComponentEncoding(false)
-	preHashID, ok := componentTypeNameToIDPreHash["lodestone_tracker"]
-	require.True(t, ok, "lodestone_tracker must exist in the pre-hash table")
-	name, ok := ComponentTypeName(preHashID)
-	require.True(t, ok)
-	require.Equal(t, "lodestone_tracker", name)
+	for _, version := range []string{"1.21.1", "1.21.5", "1.21.11"} {
+		SetCurrentSlotComponentVersion(version)
+		id, ok := componentTablesByVersion[version].nameToID["lodestone_tracker"]
+		require.True(t, ok, "lodestone_tracker must exist in %s's own table", version)
+		name, ok := ComponentTypeName(id)
+		require.True(t, ok)
+		require.Equal(t, "lodestone_tracker", name)
+	}
 
-	SetCurrentSlotComponentEncoding(true)
-	postHashID, ok := componentTypeNameToIDPostHash["lodestone_tracker"]
-	require.True(t, ok, "lodestone_tracker must exist in the post-hash table")
-	name, ok = ComponentTypeName(postHashID)
-	require.True(t, ok)
-	require.Equal(t, "lodestone_tracker", name)
-
-	_, ok = ComponentTypeName(-999999)
+	_, ok := ComponentTypeName(-999999)
 	require.False(t, ok, "an unknown ID must report ok=false, not a zero-value name")
 }
 
@@ -540,10 +562,10 @@ func TestComponentTypeNameResolvesLodestoneTrackerInBothTables(t *testing.T) {
 // the name->ID direction ComponentTypeName's own doc comment describes as
 // its counterpart.
 func TestComponentTypeIDIsComponentTypeNamesInverse(t *testing.T) {
-	prev := currentSlotComponentUsesHashedTable.Load()
-	defer func() { currentSlotComponentUsesHashedTable.Store(prev) }()
+	prev := currentSlotComponentVersion.Load()
+	defer func() { currentSlotComponentVersion.Store(prev) }()
 
-	SetCurrentSlotComponentEncoding(true)
+	SetCurrentSlotComponentVersion("1.21.11")
 	id, ok := ComponentTypeID("lodestone_tracker")
 	require.True(t, ok)
 	name, ok := ComponentTypeName(id)

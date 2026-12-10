@@ -8,21 +8,23 @@ import (
 
 // SlotCodec lets a caller supply real per-version Slot wire-format handling,
 // in place of this package's built-in pre/post-1.21.5 heuristic
-// (hashedSlotProtocolThreshold, SetCurrentSlotComponentEncoding). A
-// bot.VersionHandler set via Client.SetVersionHandler that also implements
-// SlotCodec is picked up automatically by NewManager (see manager.slotCodec)
-// -- this is the same optional-interface pattern already used elsewhere for
-// VersionHandler (e.g. bot/version_handler.go's split between the base
-// VersionHandler and its Login/Configuration sub-interfaces).
+// (hashedSlotProtocolThreshold). A bot.VersionHandler set via
+// Client.SetVersionHandler that also implements SlotCodec is picked up
+// automatically by NewManager (see manager.slotCodec) -- this is the same
+// optional-interface pattern already used elsewhere for VersionHandler
+// (e.g. bot/version_handler.go's split between the base VersionHandler and
+// its Login/Configuration sub-interfaces).
 //
-// This exists because the built-in heuristic only distinguishes two
-// buckets (pre-1.21.5 / 1.21.5+), using data/1.21.1 and data/1.21.5 as
-// representative versions for each -- see the "Known limitation" note for
-// Phase 2 in docs/plans/version-awareness-gaps.md. A caller that already
-// maintains real per-version protocol code (e.g. mc-agent's
-// handler_versions, which does this today for login/configuration) can
-// implement SlotCodec to get exact behavior for every version it supports,
-// instead of the two-bucket approximation.
+// This exists because the built-in heuristic for the Slot/HashedSlot wire
+// *format* only distinguishes two buckets (pre-1.21.5 / 1.21.5+) -- a real,
+// correctly-binary Mojang protocol change, unlike the slot-component
+// name<->ID table (SetCurrentSlotComponentVersion), which is now tracked
+// per-version exactly rather than bucketed, after that bucketing was found
+// live-wrong (see hashops.go's own doc comment on componentTablesByVersion).
+// A caller that already maintains real per-version protocol code (e.g.
+// mc-agent's handler_versions, which does this today for login/
+// configuration) can implement SlotCodec to get exact wire-format behavior
+// for every version it supports, instead of the two-bucket approximation.
 //
 // The one existing consumer, mc-agent, already has the shape this expects:
 // mc-agent/agent/version_handler_adapter.go bridges its own

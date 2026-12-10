@@ -12,8 +12,18 @@ import (
 
 	pk "github.com/Tnze/go-mc/net/packet"
 	"github.com/google/uuid"
-	basetypesPreHash "github.com/reallyoldfogie/mc-protocol-go/data/1.21.1/basetypes"
-	"github.com/reallyoldfogie/mc-protocol-go/data/1.21.5/basetypes"
+	basetypes1211 "github.com/reallyoldfogie/mc-protocol-go/data/1.21.1/basetypes"
+	basetypes12110 "github.com/reallyoldfogie/mc-protocol-go/data/1.21.10/basetypes"
+	basetypes12111 "github.com/reallyoldfogie/mc-protocol-go/data/1.21.11/basetypes"
+	basetypes1212 "github.com/reallyoldfogie/mc-protocol-go/data/1.21.2/basetypes"
+	basetypes1213 "github.com/reallyoldfogie/mc-protocol-go/data/1.21.3/basetypes"
+	basetypes1214 "github.com/reallyoldfogie/mc-protocol-go/data/1.21.4/basetypes"
+	basetypes1215 "github.com/reallyoldfogie/mc-protocol-go/data/1.21.5/basetypes"
+	basetypes1216 "github.com/reallyoldfogie/mc-protocol-go/data/1.21.6/basetypes"
+	basetypes1217 "github.com/reallyoldfogie/mc-protocol-go/data/1.21.7/basetypes"
+	basetypes1218 "github.com/reallyoldfogie/mc-protocol-go/data/1.21.8/basetypes"
+	basetypes1219 "github.com/reallyoldfogie/mc-protocol-go/data/1.21.9/basetypes"
+	basetypes261 "github.com/reallyoldfogie/mc-protocol-go/data/26.1/basetypes"
 	"github.com/reallyoldfogie/mc-protocol-go/models"
 )
 
@@ -39,45 +49,85 @@ const (
 	hashTagLongArrayEnd   = 19
 )
 
-// The slot component name<->ID tables are version-dependent, same as the
-// Slot/HashedSlot wire format switch in screen.go: pre-1.21.5 servers use
-// data/1.21.1's component numbering, 1.21.5+ servers use data/1.21.5's.
-// This mirrors that fix's exact representative-version split (see
-// hashedSlotProtocolThreshold's doc comment in screen.go) rather than
-// tracking every individual version, since Slot.WriteTo/ReadFrom (screen.go)
-// implement pk.Field and have no way to receive a packetMgr through their
-// io.Reader/io.Writer-only signatures.
-var (
-	componentTypeNameToIDPostHash = buildComponentTypeNameToID(basetypes.SlotComponentTypeMappings)
-	componentTypeIDToNamePostHash = buildComponentTypeIDToName(basetypes.SlotComponentTypeMappings)
-	componentTypeNameToIDPreHash  = buildComponentTypeNameToID(basetypesPreHash.SlotComponentTypeMappings)
-	componentTypeIDToNamePreHash  = buildComponentTypeIDToName(basetypesPreHash.SlotComponentTypeMappings)
-)
-
-// currentSlotComponentUsesHashedTable selects which table componentTypeID/
-// componentTypeName use. It mirrors mc-protocol-go/models.SetCurrentNBTVersion's
-// atomic.Pointer + nil-means-default pattern, for the same reason: nil means
-// "unset", defaulting to the post-hash (1.21.5+) table to preserve this
-// package's original, single-version behavior for callers (including
-// existing tests) that never call SetCurrentSlotComponentEncoding.
-var currentSlotComponentUsesHashedTable atomic.Pointer[bool]
-
-// SetCurrentSlotComponentEncoding selects the slot-component name<->ID table
-// used by componentTypeID/componentTypeName (and therefore Slot.WriteTo/
-// ReadFrom). NewManager calls this using the same hashedSlotProtocolThreshold
-// check as usesHashedItemSlots, so it tracks whatever version this manager's
-// packetMgr reports. Process-wide, like the NBT version it's modeled after:
-// see the "Known limitation" note for Phase 2 in
-// docs/plans/version-awareness-gaps.md.
-func SetCurrentSlotComponentEncoding(usesHashed bool) {
-	currentSlotComponentUsesHashedTable.Store(&usesHashed)
+// The slot component name<->ID tables are version-dependent - and not
+// just across the pre/post-1.21.5 Slot/HashedSlot wire-format switch in
+// screen.go. Component registration order (what assigns each component its
+// numeric ID) has drifted at nearly every version boundary actually
+// checked: 1.21.1 -> 1.21.2, 1.21.4 -> 1.21.5, 1.21.10 -> 1.21.11, and
+// 1.21.11 -> 26.1 all renumber at least one component; only 1.21.2-1.21.4
+// and 1.21.5-1.21.10 happen to share an identical table within themselves.
+// This file used to bucket every post-1.21.5 version under 1.21.5's own
+// table (and every pre-1.21.5 version under 1.21.1's) as a representative-
+// version approximation - live-confirmed wrong for 1.21.11 specifically
+// (ID 65 means lodestone_tracker there, pot_decorations under 1.21.5's
+// table) - see docs/bugs/mc-bot-go-post-hash-component-table-drift.md in
+// mc-agent (git-ignored, local to that repo) for how this was found. Fixed
+// here by building one real table per MC version mc-protocol-go generates
+// data for, selected by the exact version string
+// (SetCurrentSlotComponentVersion), the same key NewManager already passes
+// to models.SetCurrentNBTVersion - not a new, separate selection mechanism.
+var componentTablesByVersion = map[string]componentTable{
+	"1.21.1":  newComponentTable(basetypes1211.SlotComponentTypeMappings),
+	"1.21.2":  newComponentTable(basetypes1212.SlotComponentTypeMappings),
+	"1.21.3":  newComponentTable(basetypes1213.SlotComponentTypeMappings),
+	"1.21.4":  newComponentTable(basetypes1214.SlotComponentTypeMappings),
+	"1.21.5":  newComponentTable(basetypes1215.SlotComponentTypeMappings),
+	"1.21.6":  newComponentTable(basetypes1216.SlotComponentTypeMappings),
+	"1.21.7":  newComponentTable(basetypes1217.SlotComponentTypeMappings),
+	"1.21.8":  newComponentTable(basetypes1218.SlotComponentTypeMappings),
+	"1.21.9":  newComponentTable(basetypes1219.SlotComponentTypeMappings),
+	"1.21.10": newComponentTable(basetypes12110.SlotComponentTypeMappings),
+	"1.21.11": newComponentTable(basetypes12111.SlotComponentTypeMappings),
+	"26.1":    newComponentTable(basetypes261.SlotComponentTypeMappings),
 }
 
-func slotComponentUsesHashedTable() bool {
-	if v := currentSlotComponentUsesHashedTable.Load(); v != nil {
-		return *v
+// defaultComponentTableVersion is used when no version has been selected
+// (SetCurrentSlotComponentVersion never called, or called with a version
+// string componentTablesByVersion doesn't recognize) - e.g. tests that
+// construct a Slot directly with no manager involved. Matches this
+// package's original, pre-per-version-table default (the 1.21.5-era
+// table) so unrelated existing callers keep seeing the same IDs/names they
+// always have.
+const defaultComponentTableVersion = "1.21.5"
+
+// currentSlotComponentVersion selects which entry of componentTablesByVersion
+// componentTypeID/componentTypeName use. Mirrors mc-protocol-go/models.
+// SetCurrentNBTVersion's own atomic.Pointer[string] + nil-means-default
+// pattern exactly, for the same reason and using the same process-wide,
+// not-request-scoped tradeoff: see the "Known limitation" note for Phase 2
+// in docs/plans/version-awareness-gaps.md.
+var currentSlotComponentVersion atomic.Pointer[string]
+
+// SetCurrentSlotComponentVersion selects the exact MC version string whose
+// own SlotComponentTypeMappings componentTypeID/componentTypeName (and
+// therefore Slot.WriteTo/ReadFrom) use. NewManager calls this with the same
+// packetMgr.Name() value it already passes to models.SetCurrentNBTVersion,
+// so it tracks whatever version this manager's packetMgr reports.
+func SetCurrentSlotComponentVersion(version string) {
+	currentSlotComponentVersion.Store(&version)
+}
+
+func currentComponentTable() componentTable {
+	if v := currentSlotComponentVersion.Load(); v != nil {
+		if table, ok := componentTablesByVersion[*v]; ok {
+			return table
+		}
 	}
-	return true // default: preserve historical (1.21.5+) behavior when unset
+	return componentTablesByVersion[defaultComponentTableVersion]
+}
+
+// componentTable is one MC version's own slot-component name<->ID mapping,
+// built once from that version's generated basetypes.SlotComponentTypeMappings.
+type componentTable struct {
+	idToName map[int32]string
+	nameToID map[string]int32
+}
+
+func newComponentTable(mappings map[int64]string) componentTable {
+	return componentTable{
+		idToName: buildComponentTypeIDToName(mappings),
+		nameToID: buildComponentTypeNameToID(mappings),
+	}
 }
 
 func buildComponentTypeNameToID(mappings map[int64]string) map[string]int32 {
@@ -97,20 +147,12 @@ func buildComponentTypeIDToName(mappings map[int64]string) map[int32]string {
 }
 
 func componentTypeID(name string) (int32, bool) {
-	if slotComponentUsesHashedTable() {
-		id, ok := componentTypeNameToIDPostHash[name]
-		return id, ok
-	}
-	id, ok := componentTypeNameToIDPreHash[name]
+	id, ok := currentComponentTable().nameToID[name]
 	return id, ok
 }
 
 func componentTypeName(id int32) (string, bool) {
-	if slotComponentUsesHashedTable() {
-		name, ok := componentTypeIDToNamePostHash[id]
-		return name, ok
-	}
-	name, ok := componentTypeIDToNamePreHash[id]
+	name, ok := currentComponentTable().idToName[id]
 	return name, ok
 }
 
@@ -120,20 +162,20 @@ func componentTypeName(id int32) (string, bool) {
 // this package's boundary) back to its stable string name (e.g.
 // "lodestone_tracker" - no "minecraft:" prefix, matching
 // basetypes.SlotComponentTypeMappings' own convention), using whichever
-// pre/post-hash table SetCurrentSlotComponentEncoding last selected for
-// this process. Exported so a caller outside this package - mc-agent's
-// own agent package, decoding one specific named component off an
-// already-read ItemStack.Components list (docs/plans/
-// 27-stealth-avoidance-task-kind.md gap 4, local to mc-rsi-trainer and
-// untracked) - can resolve a numeric type ID without duplicating this
-// package's own version-aware table selection.
+// per-version table SetCurrentSlotComponentVersion last selected for this
+// process. Exported so a caller outside this package - mc-agent's own
+// agent package, decoding one specific named component off an already-read
+// ItemStack.Components list (docs/plans/27-stealth-avoidance-task-kind.md
+// gap 4, local to mc-rsi-trainer and untracked) - can resolve a numeric
+// type ID without duplicating this package's own version-aware table
+// selection.
 func ComponentTypeName(id int32) (string, bool) {
 	return componentTypeName(id)
 }
 
 // ComponentTypeID is ComponentTypeName's inverse - resolves a component's
 // stable string name to its version-dependent numeric type ID under
-// whichever pre/post-hash table is currently selected. Exported for the
+// whichever per-version table is currently selected. Exported for the
 // same reason ComponentTypeName is: a caller outside this package that
 // needs to construct or recognize a specific named component (e.g. a
 // test fixture, or ComponentTypeName's own counterpart check) without
