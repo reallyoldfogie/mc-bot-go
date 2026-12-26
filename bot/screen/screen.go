@@ -50,8 +50,18 @@ type manager struct {
 	inventory Inventory
 	cursor    Slot
 	events    ContainerEventsListener
-	// The last received State ID from server
-	stateID int32
+	// stateIDs is the container state ID per open window, as the server
+	// last declared it (or as advanced locally by ContainerClick). The
+	// server keeps one counter per menu: a newly opened crafting table
+	// starts from 0 however far the player inventory's counter has run, so
+	// one shared counter made every click in a new window declare a stale
+	// state ID (found live 2026-12-25: each crafting-table click answered
+	// with a full resync).
+	stateIDs map[int]int32
+	// stateWindow is the window that cursor-only (-1) and player-inventory
+	// (-2) slot packets' state IDs belong to: the most recently opened
+	// window, or 0 once it closes.
+	stateWindow int
 	// Incremented each time the server sends an inventory update.
 	serverUpdateVersion int64
 
@@ -206,7 +216,7 @@ func (m *manager) usesHashedItemSlots() bool {
 
 func (m *manager) ContainerClick(id int, slot int16, button byte, mode int32, slots ChangedSlots, carried *Slot) error {
 	m.mu.RLock()
-	stateID := m.stateID
+	stateID := m.stateIDs[id]
 	m.mu.RUnlock()
 
 	cursorHas := carried != nil && carried.Count > 0
@@ -256,7 +266,7 @@ func (m *manager) ContainerClick(id int, slot int16, button byte, mode int32, sl
 	// When the server eventually responds with a set_slot packet, it will overwrite this
 	// with the authoritative state ID from the server.
 	m.mu.Lock()
-	m.stateID++
+	m.setStateID(id, (stateID+1)&stateIDMask)
 	m.mu.Unlock()
 
 	return nil
@@ -481,6 +491,7 @@ func (m *manager) onOpenScreen(p pk.Packet) error {
 	}
 
 	m.mu.Lock()
+	m.resetWindowState(int(ContainerID), true)
 	// Create appropriate container based on type
 	if TypeInt32 < 6 {
 		// Types 0-5 are chest variants - use the specialized Chest type for backward compatibility
@@ -558,6 +569,7 @@ func (m *manager) onOpenHorseScreen(p pk.Packet) error {
 	}
 
 	m.mu.Lock()
+	m.resetWindowState(int(WindowID), true)
 	m.screens[int(WindowID)] = &horseContainer
 	m.mu.Unlock()
 
@@ -620,13 +632,13 @@ func (m *manager) onSetContentPacket(p pk.Packet) error {
 			return nil
 		}
 	}
-	m.applyServerStateID(int32(stateID))
+	m.applyServerStateID(int(containerID), int32(stateID))
 	m.recordServerUpdate()
 	m.cursor = carriedItem
 
 	if debugPath := os.Getenv("MC_AGENT_CLICK_DEBUG_PATH"); debugPath != "" {
 		if f, err := os.OpenFile(debugPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); err == nil {
-			fmt.Fprintf(f, "[%s] set_content container=%d state=%d \n\tslots= (%d) %s\n", time.Now().Format(time.RFC3339Nano), containerID, m.stateID, len(slotData), slotData)
+			fmt.Fprintf(f, "[%s] set_content container=%d state=%d \n\tslots= (%d) %s\n", time.Now().Format(time.RFC3339Nano), containerID, stateID, len(slotData), slotData)
 			_ = f.Close()
 		}
 	}
@@ -734,6 +746,7 @@ func (m *manager) ForceCloseScreen(windowID int) error {
 	if ok {
 		delete(m.screens, windowID)
 	}
+	m.resetWindowState(windowID, false)
 	m.mu.Unlock()
 
 	if ok {
@@ -765,6 +778,7 @@ func (m *manager) onCloseScreen(p pk.Packet) error {
 		}
 	}
 
+	m.resetWindowState(int(ContainerID), false)
 	c, ok := m.screens[int(ContainerID)]
 	if ok {
 		delete(m.screens, int(ContainerID))
@@ -832,12 +846,12 @@ func (m *manager) OnSetSlot(p pk.Packet) (err error) {
 	}
 
 	m.mu.Lock()
-	m.applyServerStateID(int32(stateID))
+	m.applyServerStateID(int(containerID), int32(stateID))
 	m.recordServerUpdate()
 	if debugPath := os.Getenv("MC_AGENT_CLICK_DEBUG_PATH"); debugPath != "" {
 		if f, err := os.OpenFile(debugPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); err == nil {
 			fmt.Fprintf(f, "[%s] set_slot container=%d state=%d slot=%d id=%d count=%d components=%d removes=%d\n",
-				time.Now().Format(time.RFC3339Nano), containerID, m.stateID, slotID, slotData.ID, slotData.Count, len(slotData.Components), len(slotData.RemoveComponents))
+				time.Now().Format(time.RFC3339Nano), containerID, stateID, slotID, slotData.ID, slotData.Count, len(slotData.Components), len(slotData.RemoveComponents))
 			_ = f.Close()
 		}
 	}
@@ -906,24 +920,59 @@ func (m *manager) recordServerUpdate() {
 	atomic.AddInt64(&m.serverUpdateVersion, 1)
 }
 
-// applyServerStateID updates the tracked container stateID from an incoming
-// server packet, but only ever advances it, never regresses it.
+// stateIDMask is the server's state ID range: AbstractContainerMenu
+// increments it as (stateId + 1) & 32767.
+const stateIDMask = 32767
+
+// stateIDNewer reports whether a is ahead of b in the server's wrapping
+// 15-bit state ID sequence.
+func stateIDNewer(a, b int32) bool {
+	d := (a - b) & stateIDMask
+	return d != 0 && d < (stateIDMask+1)/2
+}
+
+func (m *manager) setStateID(window int, stateID int32) {
+	if m.stateIDs == nil {
+		m.stateIDs = make(map[int]int32)
+	}
+	m.stateIDs[window] = stateID
+}
+
+// applyServerStateID updates window's tracked container stateID from an
+// incoming server packet. The first state ID seen for a window is taken as
+// is; after that it only ever advances, never regresses.
 //
-// ContainerClick optimistically bumps m.stateID locally immediately after
-// sending each click (see its comment) so back-to-back clicks fired before
-// the server acknowledges the first one still declare distinct, correct
-// stateIDs. But an incoming set_slot/set_content packet's own stateID only
-// reflects what the server had processed as of *that* packet -- it can lag
-// behind a local counter that's already been advanced by a later click sent
-// (but not yet acknowledged) in the meantime. Overwriting m.stateID
-// unconditionally with that lagging value re-exposes a stateID already
+// ContainerClick optimistically bumps the window's stateID locally right
+// after sending each click (see its comment) so back-to-back clicks fired
+// before the server acknowledges the first one still declare distinct,
+// correct stateIDs. But an incoming set_slot/set_content packet's own
+// stateID only reflects what the server had processed as of *that* packet
+// -- it can lag behind a local counter that's already been advanced by a
+// later click sent (but not yet acknowledged) in the meantime. Overwriting
+// it unconditionally with that lagging value re-exposes a stateID already
 // declared by the later click, so the server rejects that click's state
 // change and replies with a full resync (ClientboundContainerSetContent) --
 // observed live as a multi-click sequence's last click silently losing its
-// effect. Must be called with m.mu held.
-func (m *manager) applyServerStateID(stateID int32) {
-	if stateID > m.stateID {
-		m.stateID = stateID
+// effect. "Advances" is judged in the server's wrapping 15-bit sequence.
+// Must be called with m.mu held.
+func (m *manager) applyServerStateID(window int, stateID int32) {
+	if window < 0 {
+		window = m.stateWindow
+	}
+	if cur, ok := m.stateIDs[window]; !ok || stateIDNewer(stateID, cur) {
+		m.setStateID(window, stateID)
+	}
+}
+
+// resetWindowState forgets window's state ID: the server starts a newly
+// opened menu's counter from scratch, and a closed one's is gone. Must be
+// called with m.mu held.
+func (m *manager) resetWindowState(window int, opened bool) {
+	delete(m.stateIDs, window)
+	if opened {
+		m.stateWindow = window
+	} else if m.stateWindow == window {
+		m.stateWindow = 0
 	}
 }
 

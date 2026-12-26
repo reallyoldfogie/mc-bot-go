@@ -1,9 +1,9 @@
 package screen
 
 import (
-	"fmt"
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"math"
@@ -263,8 +263,8 @@ type fakeVersionHandlerWithCodec struct {
 	fakeSlotCodec
 }
 
-func (f *fakeVersionHandlerWithCodec) Version() string                        { return "test-version" }
-func (f *fakeVersionHandlerWithCodec) Login() bot.LoginHandler                { return nil }
+func (f *fakeVersionHandlerWithCodec) Version() string                         { return "test-version" }
+func (f *fakeVersionHandlerWithCodec) Login() bot.LoginHandler                 { return nil }
 func (f *fakeVersionHandlerWithCodec) Configuration() bot.ConfigurationHandler { return nil }
 
 // fakeVersionHandlerWithoutCodec satisfies bot.VersionHandler but not
@@ -272,8 +272,8 @@ func (f *fakeVersionHandlerWithCodec) Configuration() bot.ConfigurationHandler {
 // login/configuration only.
 type fakeVersionHandlerWithoutCodec struct{}
 
-func (f *fakeVersionHandlerWithoutCodec) Version() string                        { return "test-version" }
-func (f *fakeVersionHandlerWithoutCodec) Login() bot.LoginHandler                { return nil }
+func (f *fakeVersionHandlerWithoutCodec) Version() string                         { return "test-version" }
+func (f *fakeVersionHandlerWithoutCodec) Login() bot.LoginHandler                 { return nil }
 func (f *fakeVersionHandlerWithoutCodec) Configuration() bot.ConfigurationHandler { return nil }
 
 // TestNewManager_PicksUpSlotCodecFromVersionHandler covers NewManager's
@@ -341,7 +341,7 @@ func TestContainerClick_UsesSlotCodecWhenSet(t *testing.T) {
 	require.Equal(t, int32(2), fake.lastMode)
 	require.Equal(t, changed, fake.lastChangedSlots)
 	require.Same(t, carried, fake.lastCursor)
-	require.Equal(t, int32(1), m.stateID, "stateID must still advance on the codec path")
+	require.Equal(t, int32(1), m.stateIDs[9], "stateID must still advance on the codec path")
 }
 
 // TestOnSetContentPacket_DecodesEmptySlotsWithoutCodec is a regression test
@@ -362,7 +362,7 @@ func TestOnSetContentPacket_DecodesEmptySlotsWithoutCodec(t *testing.T) {
 	raw := []byte{0x05, 0x05, 0x02, 0x00, 0x00, 0x00}
 	err := m.onSetContentPacket(pk.Packet{Data: raw})
 	require.NoError(t, err)
-	require.Equal(t, int32(5), m.stateID)
+	require.Equal(t, int32(5), m.stateIDs[5])
 	require.Equal(t, pk.VarInt(0), chest.Slots[0].Count)
 	require.Equal(t, pk.VarInt(0), chest.Slots[1].Count)
 	require.Equal(t, pk.VarInt(0), m.cursor.Count)
@@ -417,12 +417,16 @@ func TestOnSetSlot_UsesSlotCodecWhenSet(t *testing.T) {
 // stateID a later, already-sent click already declared, and the server
 // rejects that click's own state change in response.
 func TestApplyServerStateID_NeverRegresses(t *testing.T) {
-	m := &manager{stateID: 5}
-	m.applyServerStateID(3) // a lagging ack
-	require.Equal(t, int32(5), m.stateID, "a lower incoming stateID must not regress the local counter")
+	m := &manager{stateIDs: map[int]int32{0: 5}}
+	m.applyServerStateID(0, 3) // a lagging ack
+	require.Equal(t, int32(5), m.stateIDs[0], "a lower incoming stateID must not regress the local counter")
 
-	m.applyServerStateID(7) // a genuinely newer server state
-	require.Equal(t, int32(7), m.stateID, "a higher incoming stateID must still advance the local counter")
+	m.applyServerStateID(0, 7) // a genuinely newer server state
+	require.Equal(t, int32(7), m.stateIDs[0], "a higher incoming stateID must still advance the local counter")
+
+	m.stateIDs[0] = 32760
+	m.applyServerStateID(0, 2) // the server's counter wrapped (& 32767)
+	require.Equal(t, int32(2), m.stateIDs[0], "a wrapped stateID is newer, not older")
 }
 
 // TestOnSetSlot_DoesNotRegressStateIDBehindAnAlreadySentClick reproduces the
@@ -445,7 +449,7 @@ func TestOnSetSlot_DoesNotRegressStateIDBehindAnAlreadySentClick(t *testing.T) {
 	// relative to what the client has already locally predicted (2).
 	raw := []byte{0x00, 0x01, 0x00, 0x00} // containerID=0, stateID=1, slotID=0
 	require.NoError(t, m.OnSetSlot(pk.Packet{Data: raw}))
-	require.Equal(t, int32(2), m.stateID, "a lagging ack for an earlier click must not undo the second click's local advance")
+	require.Equal(t, int32(2), m.stateIDs[0], "a lagging ack for an earlier click must not undo the second click's local advance")
 
 	require.NoError(t, m.ContainerClick(0, 3, 0, 0, nil, nil))
 	require.Equal(t, int32(2), fake.lastStateID, "the third click must declare the still-current stateID, not reuse the second click's")
@@ -692,7 +696,7 @@ func TestOnSetContentPacket_IgnoresAWindowThatIsAlreadyClosed(t *testing.T) {
 	m := &manager{
 		screens:   map[int]Container{}, // window 13 was opened, then closed
 		inventory: NewInventory(),
-		stateID:   7,
+		stateIDs:  map[int]int32{0: 7},
 		cursor:    Slot{ID: 5, Count: 2},
 	}
 
@@ -700,7 +704,7 @@ func TestOnSetContentPacket_IgnoresAWindowThatIsAlreadyClosed(t *testing.T) {
 	raw := []byte{0x0d, 0x63, 0x01, 0x00, 0x00}
 	require.NoError(t, m.onSetContentPacket(pk.Packet{Data: raw}))
 
-	require.Equal(t, int32(7), m.stateID, "a closed window's state ID must not overwrite ours")
+	require.Equal(t, map[int]int32{0: 7}, m.stateIDs, "a closed window's state ID must not touch ours")
 	require.Equal(t, pk.VarInt(5), m.cursor.ID, "a closed window's carried item must not overwrite our cursor")
 	require.Equal(t, pk.VarInt(2), m.cursor.Count)
 }
@@ -757,4 +761,36 @@ func TestOnCloseScreen_ClosesAWindowThatReusedAnEarlierID(t *testing.T) {
 	require.NoError(t, m.onCloseScreen(pk.Marshal(0x12, pk.VarInt(5))))
 	require.NotContains(t, m.screens, 5, "the reused ID's close must not be treated as already closed")
 	require.Equal(t, []string{"open 5", "close 5", "open 5", "close 5"}, events.log)
+}
+
+// TestNewWindowGetsItsOwnStateID reproduces the 2026-12-25 live desync: the
+// player inventory's state ID had run far ahead, and a newly opened
+// crafting table (whose server-side counter starts from 0) inherited it, so
+// every click in the table declared a stale state ID.
+func TestNewWindowGetsItsOwnStateID(t *testing.T) {
+	fake := &fakeSlotCodec{}
+	client := bot.NewClient(v1_21_1.Packets{})
+	m := &manager{c: client, slotCodec: fake, inventory: NewInventory(), screens: map[int]Container{}}
+	m.stateIDs = map[int]int32{0: 900}
+
+	m.mu.Lock()
+	m.resetWindowState(5, true) // OpenScreen for window 5
+	m.screens[5] = &Chest{Slots: make([]Slot, 2)}
+	m.mu.Unlock()
+	raw := []byte{0x05, 0x01, 0x02, 0x00, 0x00, 0x00} // set_content window 5, stateID 1
+	require.NoError(t, m.onSetContentPacket(pk.Packet{Data: raw}))
+
+	require.NoError(t, m.ContainerClick(5, 1, 0, 0, nil, nil))
+	require.Equal(t, int32(1), fake.lastStateID, "the table's first click must declare the table's state ID, not the inventory's")
+	require.NoError(t, m.ContainerClick(0, 9, 0, 0, nil, nil))
+	require.Equal(t, int32(900), fake.lastStateID, "the inventory keeps its own counter")
+
+	require.NoError(t, m.ForceCloseScreen(5))
+	m.mu.Lock()
+	m.resetWindowState(5, true) // the server reuses id 5 for a new menu
+	m.mu.Unlock()
+	raw = []byte{0x05, 0x01, 0x02, 0x00, 0x00, 0x00}
+	m.screens[5] = &Chest{Slots: make([]Slot, 2)}
+	require.NoError(t, m.onSetContentPacket(pk.Packet{Data: raw}))
+	require.Equal(t, int32(1), m.stateIDs[5], "a reopened window id starts over")
 }
