@@ -341,7 +341,7 @@ func TestContainerClick_UsesSlotCodecWhenSet(t *testing.T) {
 	require.Equal(t, int32(2), fake.lastMode)
 	require.Equal(t, changed, fake.lastChangedSlots)
 	require.Same(t, carried, fake.lastCursor)
-	require.Equal(t, int32(1), m.stateIDs[9], "stateID must still advance on the codec path")
+	require.Equal(t, int32(0), m.stateIDs[9], "a click must not advance the stateID; only the server does")
 }
 
 // TestOnSetContentPacket_DecodesEmptySlotsWithoutCodec is a regression test
@@ -409,50 +409,37 @@ func TestOnSetSlot_UsesSlotCodecWhenSet(t *testing.T) {
 	require.Equal(t, pk.VarInt(42), chest.Slots[0].ID)
 }
 
-// TestApplyServerStateID_NeverRegresses guards the fix for the race
-// documented in mc-agent's docs/bugs/craft-moveitem-remainder-lost.md:
-// ContainerClick advances m.stateID locally right after sending each click,
-// so a lagging server ack for an earlier click must never overwrite that
-// already-advanced value backward -- doing so would silently reuse a
-// stateID a later, already-sent click already declared, and the server
-// rejects that click's own state change in response.
-func TestApplyServerStateID_NeverRegresses(t *testing.T) {
+// TestApplyServerStateID_AdoptsTheServerValue: like the vanilla client,
+// the newest server packet's state ID always wins, lower or wrapped.
+func TestApplyServerStateID_AdoptsTheServerValue(t *testing.T) {
 	m := &manager{stateIDs: map[int]int32{0: 5}}
-	m.applyServerStateID(0, 3) // a lagging ack
-	require.Equal(t, int32(5), m.stateIDs[0], "a lower incoming stateID must not regress the local counter")
-
-	m.applyServerStateID(0, 7) // a genuinely newer server state
-	require.Equal(t, int32(7), m.stateIDs[0], "a higher incoming stateID must still advance the local counter")
-
-	m.stateIDs[0] = 32760
-	m.applyServerStateID(0, 2) // the server's counter wrapped (& 32767)
-	require.Equal(t, int32(2), m.stateIDs[0], "a wrapped stateID is newer, not older")
+	m.applyServerStateID(0, 3)
+	require.Equal(t, int32(3), m.stateIDs[0])
+	m.applyServerStateID(0, 7)
+	require.Equal(t, int32(7), m.stateIDs[0])
+	m.applyServerStateID(0, 2)
+	require.Equal(t, int32(2), m.stateIDs[0])
 }
 
-// TestOnSetSlot_DoesNotRegressStateIDBehindAnAlreadySentClick reproduces the
-// live desync from docs/bugs/craft-moveitem-remainder-lost.md: two
-// ContainerClick calls fire back-to-back (as MoveSingle does with
-// SetWaitForUpdates(false), ~170us apart in the live trace) before either is
-// acknowledged, so m.stateID is locally 2 ahead of the server's last-known
-// value by the time the first click's own ack -- which still only declares
-// the pre-second-click stateID -- arrives.
-func TestOnSetSlot_DoesNotRegressStateIDBehindAnAlreadySentClick(t *testing.T) {
+// TestBackToBackClicksDeclareTheServerStateID reproduces the 2026-12-26
+// live desync: the server only advances a menu's state ID when it sends a
+// slot or content packet, so clicks sent before any reply must all declare
+// the last server value. Bumping it locally per click made every click
+// after the first mismatch and draw a full resync.
+func TestBackToBackClicksDeclareTheServerStateID(t *testing.T) {
 	fake := &fakeSlotCodec{}
 	client := bot.NewClient(v1_21_1.Packets{})
 	m := &manager{c: client, slotCodec: fake, inventory: NewInventory()}
 
-	require.NoError(t, m.ContainerClick(0, 1, 0, 0, nil, nil)) // declares stateID 0, local advances to 1
-	require.NoError(t, m.ContainerClick(0, 2, 0, 0, nil, nil)) // declares stateID 1, local advances to 2
+	require.NoError(t, m.ContainerClick(0, 1, 0, 0, nil, nil))
+	require.Equal(t, int32(0), fake.lastStateID)
+	require.NoError(t, m.ContainerClick(0, 2, 0, 0, nil, nil))
+	require.Equal(t, int32(0), fake.lastStateID, "no server packet arrived, so the state ID is unchanged")
 
-	// The server's ack for the *first* click only, arriving after both were
-	// already sent -- its own declared stateID (1) is genuinely stale
-	// relative to what the client has already locally predicted (2).
-	raw := []byte{0x00, 0x01, 0x00, 0x00} // containerID=0, stateID=1, slotID=0
+	raw := []byte{0x00, 0x04, 0x00, 0x00} // set_slot containerID=0, stateID=4, slotID=0
 	require.NoError(t, m.OnSetSlot(pk.Packet{Data: raw}))
-	require.Equal(t, int32(2), m.stateIDs[0], "a lagging ack for an earlier click must not undo the second click's local advance")
-
 	require.NoError(t, m.ContainerClick(0, 3, 0, 0, nil, nil))
-	require.Equal(t, int32(2), fake.lastStateID, "the third click must declare the still-current stateID, not reuse the second click's")
+	require.Equal(t, int32(4), fake.lastStateID, "the next click declares the server's latest state ID")
 }
 
 // TestOnSetPlayerInventory_UsesSlotCodecWhenSet covers the same dispatch

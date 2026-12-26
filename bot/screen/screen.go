@@ -259,15 +259,15 @@ func (m *manager) ContainerClick(id int, slot int16, button byte, mode int32, sl
 		}
 	}
 
-	// CRITICAL: Increment state ID locally after sending the packet
-	// This is necessary for rapid successive clicks that happen before the server responds.
-	// The Minecraft server increments its state ID when processing each click, so we must
-	// mirror that behavior on the client side to keep state IDs in sync.
-	// When the server eventually responds with a set_slot packet, it will overwrite this
-	// with the authoritative state ID from the server.
-	m.mu.Lock()
-	m.setStateID(id, (stateID+1)&stateIDMask)
-	m.mu.Unlock()
+	// The state ID is not advanced here. Like the vanilla client
+	// (MultiPlayerGameMode.handleInventoryMouseClick sends
+	// menu.getStateId() as is), a click declares the last state ID the
+	// server sent. The server only advances its counter when it sends a
+	// slot or content packet, not per click, so a local bump made every
+	// click after the first mismatch and draw a full resync. Those resyncs
+	// carried state from before the clicks still in flight and overwrote
+	// the inventory manager's predictions mid-sequence: a crafting table
+	// craft with 3 planks "placed" all 8 of a chest's, and crafted slabs.
 
 	return nil
 }
@@ -924,13 +924,6 @@ func (m *manager) recordServerUpdate() {
 // increments it as (stateId + 1) & 32767.
 const stateIDMask = 32767
 
-// stateIDNewer reports whether a is ahead of b in the server's wrapping
-// 15-bit state ID sequence.
-func stateIDNewer(a, b int32) bool {
-	d := (a - b) & stateIDMask
-	return d != 0 && d < (stateIDMask+1)/2
-}
-
 func (m *manager) setStateID(window int, stateID int32) {
 	if m.stateIDs == nil {
 		m.stateIDs = make(map[int]int32)
@@ -938,30 +931,16 @@ func (m *manager) setStateID(window int, stateID int32) {
 	m.stateIDs[window] = stateID
 }
 
-// applyServerStateID updates window's tracked container stateID from an
-// incoming server packet. The first state ID seen for a window is taken as
-// is; after that it only ever advances, never regresses.
-//
-// ContainerClick optimistically bumps the window's stateID locally right
-// after sending each click (see its comment) so back-to-back clicks fired
-// before the server acknowledges the first one still declare distinct,
-// correct stateIDs. But an incoming set_slot/set_content packet's own
-// stateID only reflects what the server had processed as of *that* packet
-// -- it can lag behind a local counter that's already been advanced by a
-// later click sent (but not yet acknowledged) in the meantime. Overwriting
-// it unconditionally with that lagging value re-exposes a stateID already
-// declared by the later click, so the server rejects that click's state
-// change and replies with a full resync (ClientboundContainerSetContent) --
-// observed live as a multi-click sequence's last click silently losing its
-// effect. "Advances" is judged in the server's wrapping 15-bit sequence.
-// Must be called with m.mu held.
+// applyServerStateID records window's state ID from an incoming server
+// packet. The latest packet always wins, as in the vanilla client
+// (AbstractContainerMenu.setItem/initializeContents): packets arrive in
+// order, so the newest one carries the server's current counter. Must be
+// called with m.mu held.
 func (m *manager) applyServerStateID(window int, stateID int32) {
 	if window < 0 {
 		window = m.stateWindow
 	}
-	if cur, ok := m.stateIDs[window]; !ok || stateIDNewer(stateID, cur) {
-		m.setStateID(window, stateID)
-	}
+	m.setStateID(window, stateID&stateIDMask)
 }
 
 // resetWindowState forgets window's state ID: the server starts a newly
