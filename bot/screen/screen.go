@@ -64,6 +64,19 @@ type manager struct {
 	stateWindow int
 	// Incremented each time the server sends an inventory update.
 	serverUpdateVersion int64
+	// closedWindowID/closedWindow are the window this client most recently
+	// closed itself (ForceCloseScreen), kept until the next window opens.
+	// The server can still send slot updates for it that it queued before
+	// it processed our close; those carry the player's own rows, and the
+	// server counts them as delivered, so dropping them leaves a slot in
+	// m.inventory wrong for good (found live 2026-12-31: a stick the
+	// server had already moved stayed in a bot's inventory through every
+	// later /clear). They are applied to this window and mirrored into
+	// m.inventory instead. Late packets always precede the next OpenScreen
+	// (the server processes our close before any later open), so the next
+	// open ends the window's life here.
+	closedWindowID int
+	closedWindow   Container
 
 	packetMgr models.PacketMgr
 
@@ -237,26 +250,8 @@ func (m *manager) ContainerClick(id int, slot int16, button byte, mode int32, sl
 		}
 	}
 
-	if m.slotCodec != nil {
-		if err := m.slotCodec.SendContainerClick(m.c.Conn(), id, stateID, slot, button, mode, slots, carried); err != nil {
-			return err
-		}
-	} else {
-		var (
-			packet pk.Packet
-			err    error
-		)
-		if m.usesHashedItemSlots() {
-			packet, _, err = m.buildHashedContainerClick(id, slot, button, mode, slots, carried, stateID)
-		} else {
-			packet, _, err = m.buildPlainContainerClick(id, slot, button, mode, slots, carried, stateID)
-		}
-		if err != nil {
-			return err
-		}
-		if err := m.c.Conn().WritePacket(packet); err != nil {
-			return err
-		}
+	if err := m.sendContainerClick(id, stateID, slot, button, mode, slots, carried); err != nil {
+		return err
 	}
 
 	// The state ID is not advanced here. Like the vanilla client
@@ -270,6 +265,48 @@ func (m *manager) ContainerClick(id int, slot int16, button byte, mode int32, sl
 	// craft with 3 planks "placed" all 8 of a chest's, and crafted slabs.
 
 	return nil
+}
+
+// sendContainerClick writes one ServerboundContainerClick declaring stateID.
+func (m *manager) sendContainerClick(id int, stateID int32, slot int16, button byte, mode int32, slots ChangedSlots, carried *Slot) error {
+	if m.slotCodec != nil {
+		return m.slotCodec.SendContainerClick(m.c.Conn(), id, stateID, slot, button, mode, slots, carried)
+	}
+	var (
+		packet pk.Packet
+		err    error
+	)
+	if m.usesHashedItemSlots() {
+		packet, _, err = m.buildHashedContainerClick(id, slot, button, mode, slots, carried, stateID)
+	} else {
+		packet, _, err = m.buildPlainContainerClick(id, slot, button, mode, slots, carried, stateID)
+	}
+	if err != nil {
+		return err
+	}
+	return m.c.Conn().WritePacket(packet)
+}
+
+// RequestInventoryResync asks the server to resend the whole player
+// inventory (window 0), for a caller that has evidence its copy has drifted
+// from the server's, such as items still held after a /clear the server
+// reported as complete. A slot the client got wrong is otherwise never
+// corrected: the server only sends changes against what it believes it
+// last sent.
+//
+// It sends a click that does nothing (PICKUP on slot -1: no slot, and,
+// unlike -999, no throw of the carried item) declaring a state ID that
+// can't be the server's current one. Vanilla's handleContainerClick answers
+// a state ID mismatch with broadcastFullState: a ClientboundContainerSetContent
+// for the whole window, which onSetContentPacket applies. The click is
+// ignored if another window is open server-side; callers use it with no
+// container open.
+func (m *manager) RequestInventoryResync() error {
+	m.mu.RLock()
+	stale := (m.stateIDs[0] + stateIDMask) & stateIDMask // ours minus one
+	cursor := m.cursor
+	m.mu.RUnlock()
+	return m.sendContainerClick(0, stale, -1, 0, 0, ChangedSlots{}, &cursor)
 }
 
 // buildHashedContainerClick builds a ServerboundContainerClick packet using
@@ -491,6 +528,7 @@ func (m *manager) onOpenScreen(p pk.Packet) error {
 	}
 
 	m.mu.Lock()
+	m.forgetClosedWindow()
 	m.resetWindowState(int(ContainerID), true)
 	// Create appropriate container based on type
 	if TypeInt32 < 6 {
@@ -569,6 +607,7 @@ func (m *manager) onOpenHorseScreen(p pk.Packet) error {
 	}
 
 	m.mu.Lock()
+	m.forgetClosedWindow()
 	m.resetWindowState(int(WindowID), true)
 	m.screens[int(WindowID)] = &horseContainer
 	m.mu.Unlock()
@@ -628,7 +667,18 @@ func (m *manager) onSetContentPacket(p pk.Packet) error {
 	// packets for a menu that isn't open.
 	if containerID != 0 {
 		if _, open := m.screens[int(containerID)]; !open {
+			// Its player rows still count; see closedWindow.
+			var err error
+			if c := m.lateClosedWindow(int(containerID)); c != nil {
+				err = applyLateSlots(c, slotData)
+				if err == nil {
+					err = m.mirrorPlayerInventory(c)
+				}
+			}
 			m.mu.Unlock()
+			if err != nil {
+				return Error{err}
+			}
 			return nil
 		}
 	}
@@ -745,6 +795,7 @@ func (m *manager) ForceCloseScreen(windowID int) error {
 	c, ok := m.screens[windowID]
 	if ok {
 		delete(m.screens, windowID)
+		m.closedWindowID, m.closedWindow = windowID, c
 	}
 	m.resetWindowState(windowID, false)
 	m.mu.Unlock()
@@ -862,6 +913,12 @@ func (m *manager) OnSetSlot(p pk.Packet) (err error) {
 	} else if containerID == -2 {
 		err = m.inventory.OnSetSlot(int(slotID), slotData)
 	} else if c, ok := m.screens[int(containerID)]; ok {
+		err = c.OnSetSlot(int(slotID), slotData)
+		if err == nil {
+			err = m.mirrorPlayerInventory(c)
+		}
+	} else if c := m.lateClosedWindow(int(containerID)); c != nil {
+		// Its player rows still count; see closedWindow.
 		err = c.OnSetSlot(int(slotID), slotData)
 		if err == nil {
 			err = m.mirrorPlayerInventory(c)
@@ -1144,6 +1201,31 @@ func (s *Slot) ReadFrom(r io.Reader) (n int64, err error) {
 type playerInventoryView interface {
 	Main() []Slot
 	Hotbar() []Slot
+}
+
+// lateClosedWindow returns the window this client closed itself if id names
+// it, nil otherwise. Caller must hold m.mu.
+func (m *manager) lateClosedWindow(id int) Container {
+	if m.closedWindow != nil && id == m.closedWindowID {
+		return m.closedWindow
+	}
+	return nil
+}
+
+// forgetClosedWindow ends closedWindow's life: called when a window opens.
+// Caller must hold m.mu.
+func (m *manager) forgetClosedWindow() {
+	m.closedWindowID, m.closedWindow = 0, nil
+}
+
+// applyLateSlots writes a full content packet's slots into a window.
+func applyLateSlots(c Container, slots Slots) error {
+	for i, v := range slots {
+		if err := c.OnSetSlot(i, v); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // mirrorPlayerInventory copies the player-inventory rows of an open
